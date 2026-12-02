@@ -1,5 +1,5 @@
 """
-24/7 YouTube streamer (ffmpeg `-c copy`) for a Hugging Face Docker Space or any Docker host.
+24/7 YouTube streamer for a Hugging Face Docker Space or any Docker host.
 
 Configuration (Space secrets / environment variables)
   YOUTUBE_STREAM_KEY  stream key. Auto-starts on every boot. Never written to disk or rendered in HTML.
@@ -79,27 +79,41 @@ def probe_duration(path):
         return None
 
 
-def build_command(path, key, loop):
+def build_command(path, key, loop, audio_path=None):
     cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'warning', '-nostats',
-           '-progress', 'pipe:1',            # machine-readable progress => stall detection
-           '-re']
-    if loop:
-        # One process plays the file many times (one RTMP session for hours instead of one per
-        # pass), then exits cleanly and the supervisor starts a fresh one => timestamps reset to 0.
-        d = probe_duration(path)
-        plays = int(ROTATE_SECONDS // d) if d else 500
-        cmd += ['-stream_loop', str(max(plays - 1, 0))]   # N = number of *extra* plays
-    cmd += ['-fflags', '+genpts', '-avoid_negative_ts', 'make_zero', '-i', path,
-            '-c', 'copy', '-flvflags', 'no_duration_filesize',
-            '-f', 'flv', f'{INGEST_URL}/{key}']
+           '-progress', 'pipe:1']            # machine-readable progress => stall detection
+    if audio_path:
+        for input_path in (path, audio_path):
+            cmd += ['-re']
+            if loop:
+                cmd += ['-stream_loop', '-1']
+            cmd += ['-fflags', '+genpts', '-i', input_path]
+        cmd += ['-avoid_negative_ts', 'make_zero', '-map', '0:v:0', '-map', '1:a:0',
+                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k']
+        if loop:
+            cmd += ['-t', str(ROTATE_SECONDS)]
+        else:
+            cmd += ['-shortest']
+    else:
+        cmd += ['-re']
+        if loop:
+            # One process plays the file many times (one RTMP session for hours instead of one per
+            # pass), then exits cleanly and the supervisor starts a fresh one => timestamps reset to 0.
+            d = probe_duration(path)
+            plays = int(ROTATE_SECONDS // d) if d else 500
+            cmd += ['-stream_loop', str(max(plays - 1, 0))]   # N = number of *extra* plays
+        cmd += ['-fflags', '+genpts', '-avoid_negative_ts', 'make_zero', '-i', path,
+                '-c', 'copy']
+    cmd += ['-flvflags', 'no_duration_filesize', '-f', 'flv', f'{INGEST_URL}/{key}']
     return cmd
 
 
 class Stream:
-    def __init__(self, key, filename, loop):
+    def __init__(self, key, filename, loop, audio_filename=None):
         self.id = secrets.token_hex(4)            # used in URLs/HTML instead of the key
         self.key = key
         self.filename = filename
+        self.audio_filename = audio_filename
         self.loop = loop
         self.proc = None
         self.state = 'starting'                   # starting | live | waiting
@@ -155,7 +169,10 @@ def _launch(s):
     path = safe_path(s.filename)
     if not path:
         raise FileNotFoundError(f'{s.filename} is missing from the library')
-    proc = subprocess.Popen(build_command(path, s.key, s.loop),
+    audio_path = safe_path(s.audio_filename) if s.audio_filename else None
+    if s.audio_filename and not audio_path:
+        raise FileNotFoundError(f'{s.audio_filename} is missing from the library')
+    proc = subprocess.Popen(build_command(path, s.key, s.loop, audio_path),
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1, errors='replace')
     now = time.monotonic()
@@ -163,7 +180,8 @@ def _launch(s):
     s.run_started = s.last_progress = now
     s.out_time = 0.0
     threading.Thread(target=_reader, args=(s, proc), daemon=True).start()
-    log.info('[%s] ffmpeg started (pid %s, file %s, loop=%s)', s.id, proc.pid, s.filename, s.loop)
+    log.info('[%s] ffmpeg started (pid %s, file %s, audio=%s, loop=%s)',
+             s.id, proc.pid, s.filename, s.audio_filename, s.loop)
 
 
 def _schedule_retry(s, now, why):
@@ -241,22 +259,28 @@ def supervise():
             log.exception('supervisor tick failed')
 
 
-def add_stream(key, filename, loop):
+def add_stream(key, filename, loop, audio_filename=None):
     with lock:
         for sid, old in list(streams.items()):       # one stream per key
             if old.key == key:
                 del streams[sid]
                 _terminate(old.proc)
-        s = Stream(key, filename, loop)
+        s = Stream(key, filename, loop, audio_filename)
         streams[s.id] = s
         _try_launch(s, time.monotonic())
         return s
 
 
+def stream_uses_file(stream, filename):
+    return filename in (stream.filename, stream.audio_filename)
+
+
 def snapshot():
     now = time.monotonic()
     with lock:
-        return [{'id': s.id, 'key_hint': '…' + s.key[-4:], 'filename': s.filename,
+        return [{'id': s.id, 'key_hint': '…' + s.key[-4:],
+                 'filename': (f'{s.filename} + {s.audio_filename}'
+                              if s.audio_filename else s.filename),
                  'loop': s.loop, 'state': s.state, 'restarts': s.restarts,
                  'uptime': int(now - s.run_started) if s.proc else 0,
                  'last_exit': s.last_exit, 'log': list(s.log)[-8:]}
@@ -308,7 +332,7 @@ def upload_file():
         flash('Invalid file name', 'danger')
         return redirect(url_for('index'))
     with lock:
-        if any(s.filename == filename for s in streams.values()):
+        if any(stream_uses_file(s, filename) for s in streams.values()):
             flash('Cannot overwrite a file that is currently streaming!', 'danger')
             return redirect(url_for('index'))
     f.save(os.path.join(UPLOAD_FOLDER, filename))
@@ -320,7 +344,7 @@ def upload_file():
 def delete_file(filename):
     path = safe_path(filename)
     with lock:
-        in_use = any(s.filename == filename for s in streams.values())
+        in_use = any(stream_uses_file(s, filename) for s in streams.values())
     if in_use:
         flash('Cannot delete a file that is currently streaming!', 'danger')
     elif not path:
@@ -334,17 +358,27 @@ def delete_file(filename):
 @app.route('/start', methods=['POST'])
 def start_stream():
     key = (request.form.get('stream_key') or '').strip()
+    media_mode = request.form.get('media_mode', 'single')
     filename = (request.form.get('selected_file') or '').strip()
+    audio_filename = None
+    if media_mode == 'separate':
+        filename = (request.form.get('selected_video') or '').strip()
+        audio_filename = (request.form.get('selected_audio') or '').strip()
     loop = 'loop' in request.form
-    if not key or not filename:
-        flash('Please select a file and enter a stream key', 'danger')
+    if media_mode not in ('single', 'separate'):
+        flash('Invalid media mode', 'danger')
+    elif not key or not filename or (media_mode == 'separate' and not audio_filename):
+        flash('Please select the media files and enter a stream key', 'danger')
     elif not KEY_RE.fullmatch(key):
         flash('That does not look like a YouTube stream key', 'danger')
     elif not safe_path(filename):
         flash(f'File "{filename}" not found in library', 'danger')
+    elif audio_filename and not safe_path(audio_filename):
+        flash(f'File "{audio_filename}" not found in library', 'danger')
     else:
-        add_stream(key, filename, loop)
-        flash(f'Stream started: {filename} (loop={loop})', 'success')
+        add_stream(key, filename, loop, audio_filename)
+        source = f'{filename} + {audio_filename}' if audio_filename else filename
+        flash(f'Stream started: {source} (loop={loop})', 'success')
     return redirect(url_for('index'))
 
 

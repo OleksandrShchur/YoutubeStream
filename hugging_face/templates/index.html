@@ -28,8 +28,9 @@
                 <div class="card p-4">
                     <h4>1. Завантаження в бібліотеку</h4>
                     <form action="/upload" method="post" enctype="multipart/form-data">
-                        <input type="file" name="video_file" class="form-control mb-2" required>
-                        <button type="submit" class="btn btn-success w-100">Завантажити файл</button>
+                        <input type="file" name="video_file" class="form-control mb-2"
+                            accept="video/*,audio/*" required>
+                        <button type="submit" class="btn btn-success w-100">Завантажити відео або аудіо</button>
                     </form>
                     <hr>
                     <h5>Файли на сервері:</h5>
@@ -50,10 +51,38 @@
                 <div class="card p-4">
                     <h4>2. Запуск трансляції</h4>
                     <form action="/start" method="post">
-                        <label class="form-label">Оберіть відео:</label>
-                        <select name="selected_file" class="form-select mb-3" required>
-                            {% for file in files %}<option value="{{ file }}">{{ file }}</option>{% endfor %}
-                        </select>
+                        <label class="form-label">Джерело:</label>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="media_mode"
+                                id="mode-single" value="single" checked>
+                            <label class="form-check-label" for="mode-single">
+                                Один файл (відео разом з аудіо)
+                            </label>
+                        </div>
+                        <div class="form-check mb-3">
+                            <input class="form-check-input" type="radio" name="media_mode"
+                                id="mode-separate" value="separate">
+                            <label class="form-check-label" for="mode-separate">
+                                Окремі файли відео та аудіо
+                            </label>
+                        </div>
+
+                        <div id="single-file-fields">
+                            <label class="form-label" for="selected-file">Відеофайл з аудіо:</label>
+                            <select name="selected_file" id="selected-file" class="form-select mb-3" required>
+                                {% for file in files %}<option value="{{ file }}">{{ file }}</option>{% endfor %}
+                            </select>
+                        </div>
+                        <div id="separate-file-fields" hidden>
+                            <label class="form-label" for="selected-video">Відеофайл:</label>
+                            <select name="selected_video" id="selected-video" class="form-select mb-3" disabled>
+                                {% for file in files %}<option value="{{ file }}">{{ file }}</option>{% endfor %}
+                            </select>
+                            <label class="form-label" for="selected-audio">Аудіофайл:</label>
+                            <select name="selected_audio" id="selected-audio" class="form-select mb-3" disabled>
+                                {% for file in files %}<option value="{{ file }}">{{ file }}</option>{% endfor %}
+                            </select>
+                        </div>
 
                         <label class="form-label">Ключ трансляції YouTube:</label>
                         <input type="password" name="stream_key" class="form-control mb-3"
@@ -111,6 +140,32 @@
             </div>
         </div>
     </div>
+    <script>
+        const singleFields = document.getElementById('single-file-fields');
+        const separateFields = document.getElementById('separate-file-fields');
+        const singleFile = document.getElementById('selected-file');
+        const separateFiles = [
+            document.getElementById('selected-video'),
+            document.getElementById('selected-audio')
+        ];
+
+        function updateMediaFields() {
+            const separate = document.getElementById('mode-separate').checked;
+            singleFields.hidden = separate;
+            singleFile.disabled = separate;
+            singleFile.required = !separate;
+            separateFields.hidden = !separate;
+            separateFiles.forEach((field) => {
+                field.disabled = !separate;
+                field.required = separate;
+            });
+        }
+
+        document.querySelectorAll('input[name="media_mode"]').forEach((input) => {
+            input.addEventListener('change', updateMediaFields);
+        });
+        updateMediaFields();
+    </script>
 </body>
 
 </html>
